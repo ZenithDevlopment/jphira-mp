@@ -30,14 +30,17 @@ public final class RoomSelectChart extends RoomGameState {
 
     private static final List<Integer> NOTICE_SECONDS = List.of(150, 120, 90, 60, 30, 10, 5, 3, 2, 1);
     private static final Random RANDOM = new Random();
+    private static final long VOTE_COOLDOWN_MILLIS = 400;
 
     /** Keyed by player id so a reconnect does not reset or duplicate a player's vote. */
     private final Map<Integer, Integer> voteByPlayer = new ConcurrentHashMap<>();
+    private final Map<Integer, Long> lastVoteAt = new ConcurrentHashMap<>();
     private final Set<ScheduledFuture<?>> countdownTasks = ConcurrentHashMap.newKeySet();
     private final ChartPool.PoolSnapshot currentPoolInfo;
     private final List<ChartInfo> currentPool;
     private final int countdownSeconds;
     private final AtomicBoolean countdownRunning = new AtomicBoolean();
+    private final AtomicBoolean voteBoardHintSent = new AtomicBoolean();
     /** Ready pressed while still voting; honoured when the ready phase starts. */
     private final Set<Integer> readyIntents = ConcurrentHashMap.newKeySet();
     private volatile ChartInfo lockedChart;
@@ -48,6 +51,7 @@ public final class RoomSelectChart extends RoomGameState {
 
     public RoomSelectChart(LocalRoom room, Consumer<RoomGameState> stateUpdater, ChartInfo chart) {
         super(room, stateUpdater, chart);
+        room.getChartPool().beginRound();
         this.currentPoolInfo = room.getChartPool().getCurrentPoolSnapshot();
         this.currentPool = currentPoolInfo.chartIds().stream()
                 .map(ChartPool::getChartInfo)
@@ -66,6 +70,7 @@ public final class RoomSelectChart extends RoomGameState {
     @Override
     public void handleLeave(Player player) {
         voteByPlayer.remove(player.getId());
+        lastVoteAt.remove(player.getId());
         broadcastVoteBoardHint();
         updateCountdownState();
     }
@@ -158,12 +163,37 @@ public final class RoomSelectChart extends RoomGameState {
         }
 
         ChartInfo chart = ChartPool.getChartInfo(chartId);
-        voteByPlayer.put(player.getId(), chartId);
+        int playerId = player.getId();
+        Integer previousVote = voteByPlayer.get(playerId);
+        if (previousVote != null && previousVote == chartId) {
+            return;
+        }
+
+        long now = System.nanoTime();
+        Long previousVoteAt = lastVoteAt.get(playerId);
+        if (previousVoteAt != null && now - previousVoteAt < TimeUnit.MILLISECONDS.toNanos(VOTE_COOLDOWN_MILLIS)) {
+            throw GameOperationException.rateLimited();
+        }
+
+        ChartInfo previousLeading = findLeadingChart();
+        voteByPlayer.put(playerId, chartId);
+        lastVoteAt.put(playerId, now);
         Server.getLogger().info("Vote in {}: {} (#{}) -> {}", room.getRoomId(),
                 player.getName(), player.getId(), formatChartName(chart));
-        broadcastSystemMessage(player.getName() + " 已投票：" + formatChartName(chart));
-        broadcastLeadingChart();
+        ChartInfo leading = findLeadingChart();
+        if (leading != null && (previousLeading == null || leading.getId() != previousLeading.getId())) {
+            broadcastLeadingChart();
+        }
         broadcastVoteBoardHint();
+    }
+
+    private ChartInfo findLeadingChart() {
+        Map<Integer, Long> votes = voteByPlayer.values().stream()
+                .collect(Collectors.groupingBy(id -> id, Collectors.counting()));
+        return currentPool.stream()
+                .filter(chart -> votes.containsKey(chart.getId()))
+                .max(Comparator.comparingLong(chart -> votes.get(chart.getId())))
+                .orElse(null);
     }
 
     /**
@@ -173,13 +203,7 @@ public final class RoomSelectChart extends RoomGameState {
      * locally before the packet ever reaches the server.
      */
     private void broadcastLeadingChart() {
-        Map<Integer, Long> votes = voteByPlayer.values().stream()
-                .collect(Collectors.groupingBy(id -> id, Collectors.counting()));
-
-        ChartInfo leading = currentPool.stream()
-                .filter(chart -> votes.containsKey(chart.getId()))
-                .max(Comparator.comparingLong(chart -> votes.get(chart.getId())))
-                .orElse(null);
+        ChartInfo leading = findLeadingChart();
         if (leading == null) {
             return;
         }
@@ -212,7 +236,7 @@ public final class RoomSelectChart extends RoomGameState {
     public void sendVoteBoard(Player player) {
         PlayerPointService.PointSummary point = PlayerPointService.getSummary(player);
         sendSystemMessage(player, MESSAGE_SEPARATOR);
-        sendSystemMessage(player, "当前积分：" + point.points() + "，积分排名：#" + point.rank());
+        sendSystemMessage(player, "当前积分：" + point.points() + (point.rank() > 0 ? "，积分排名：#" + point.rank() : "，暂未上榜"));
         sendSystemMessage(player, room.getRoomId() + " 本轮谱池 #" + currentPoolInfo.id());
         if (currentPoolInfo.favoriteId() != null) {
             sendSystemMessage(player, "谱面收藏夹 ID：" + currentPoolInfo.favoriteId());
@@ -226,7 +250,9 @@ public final class RoomSelectChart extends RoomGameState {
     }
 
     public void broadcastVoteBoardHint() {
-        broadcast(op -> op.receiveChat(SYSTEM_PLAYER_ID, "点击锁定房间按钮查看当前谱池状态。"));
+        if (voteBoardHintSent.compareAndSet(false, true)) {
+            broadcast(op -> op.receiveChat(SYSTEM_PLAYER_ID, "点击锁定房间按钮查看当前谱池状态。"));
+        }
     }
 
     private List<String> buildVoteBoardLines() {
@@ -241,6 +267,18 @@ public final class RoomSelectChart extends RoomGameState {
 
     private String formatChartName(ChartInfo chart) {
         return chart.getName() + " | Lv." + chart.getLevel() + " | ID:" + chart.getId();
+    }
+
+    public void reloadCurrentPool() {
+        stopCountdown();
+        voteByPlayer.clear();
+        lastVoteAt.clear();
+        readyIntents.clear();
+        lockedChart = null;
+        RoomSelectChart state = new RoomSelectChart(room, stateUpdater);
+        updateGameState(state);
+        state.broadcastVoteBoard();
+        state.activate();
     }
 
     public void activate() {
@@ -266,11 +304,15 @@ public final class RoomSelectChart extends RoomGameState {
         NOTICE_SECONDS.stream()
                 .filter(seconds -> seconds <= countdownSeconds)
                 .forEach(seconds -> countdownTasks.add(TIMER.schedule(
-                        () -> noticeCountdown(seconds),
+                        () -> room.runStateTask(() -> noticeCountdown(seconds)),
                         countdownSeconds - seconds,
                         TimeUnit.SECONDS
                 )));
-        countdownTasks.add(TIMER.schedule(this::finishCountdown, countdownSeconds, TimeUnit.SECONDS));
+        countdownTasks.add(TIMER.schedule(
+                () -> room.runStateTask(this::finishCountdown),
+                countdownSeconds,
+                TimeUnit.SECONDS
+        ));
     }
 
     private void stopCountdown() {

@@ -1,9 +1,9 @@
 package top.rymc.phira.main.http;
 
-import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
-import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
+import com.google.gson.Strictness;
+import com.google.gson.stream.JsonReader;
+import com.google.gson.stream.JsonToken;
 import top.rymc.phira.main.Server;
 import top.rymc.phira.main.game.point.PlayerPointService;
 import top.rymc.phira.main.game.record.RoundRecordService;
@@ -12,13 +12,12 @@ import top.rymc.phira.main.game.room.chart.SubmissionService;
 import top.rymc.phira.main.util.GsonUtil;
 
 import java.io.IOException;
-import java.io.Writer;
+import java.io.StringReader;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
-import java.util.LinkedHashSet;
-import java.util.Set;
 
 /**
  * Import and export of every persisted data set.
@@ -30,6 +29,8 @@ import java.util.Set;
 public final class DataTransferService {
 
     private static final Path BACKUP_DIR = Path.of("data", "backups");
+    /** Serializes complete transfer operations, including flush, backup, merge and commit. */
+    private static final Object IMPORT_LOCK = new Object();
     /** Milliseconds, because two imports in the same second would otherwise collide. */
     private static final DateTimeFormatter STAMP = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS");
     /** Reject absurd uploads before they reach the parser. */
@@ -85,14 +86,29 @@ public final class DataTransferService {
 
     /** @return the stored document, or an empty one when the file does not exist yet */
     public static String exportJson(Kind kind) throws IOException {
-        Path file = kind.file();
-        if (!Files.exists(file)) {
-            return kind.emptyDocument();
+        synchronized (IMPORT_LOCK) {
+            flushBeforeTransfer(kind);
+            Path file = kind.file();
+            if (!Files.exists(file)) {
+                return kind.emptyDocument();
+            }
+            return Files.readString(file);
         }
-        return Files.readString(file);
+    }
+
+    private static void flushBeforeTransfer(Kind kind) {
+        switch (kind) {
+            case POINTS -> PlayerPointService.flush();
+            case RECORDS -> RoundRecordService.flush();
+            default -> {
+            }
+        }
     }
 
     public record ImportResult(int imported, int total, String backupFile) {
+    }
+
+    private record AppliedImport(int imported, String backupFile) {
     }
 
     /**
@@ -101,36 +117,53 @@ public final class DataTransferService {
      * @param merge keep existing rows and only add or overwrite the incoming ones
      */
     public static ImportResult importJson(Kind kind, String document, boolean merge) throws IOException {
+        synchronized (IMPORT_LOCK) {
+            return importJsonLocked(kind, document, merge);
+        }
+    }
+
+    private static ImportResult importJsonLocked(Kind kind, String document, boolean merge) throws IOException {
         if (document == null || document.isBlank()) {
             throw new IllegalArgumentException("内容为空");
         }
-        if (document.length() > MAX_IMPORT_BYTES) {
+        if (document.length() > MAX_IMPORT_BYTES
+                || document.getBytes(StandardCharsets.UTF_8).length > MAX_IMPORT_BYTES) {
             throw new IllegalArgumentException("内容过大");
         }
 
-        // Validate the shape before touching anything on disk. Lenient parsing happily turns
-        // "not-json" into a JsonPrimitive, so a null check alone is not enough.
-        JsonElement parsed;
-        try {
-            parsed = JsonParser.parseString(document);
-        } catch (RuntimeException e) {
-            throw new IllegalArgumentException("不是有效的 JSON");
-        }
+        JsonElement parsed = parseDocument(document);
         validate(kind, parsed);
-
-        String backup = backup(kind);
-        String target = merge ? mergeDocument(kind, parsed) : document;
-        int count = countRows(kind, JsonParser.parseString(target));
-
-        Files.createDirectories(kind.file().getParent());
-        try (Writer writer = Files.newBufferedWriter(kind.file())) {
-            writer.write(target);
-        }
-        reload(kind);
+        AppliedImport applied = switch (kind) {
+            case ADMINS -> {
+                AdminService.TransferResult result =
+                        AdminService.importJson(document, merge, () -> backup(kind));
+                yield new AppliedImport(result.imported(), result.backupFile());
+            }
+            case POOLS -> {
+                ChartPool.TransferResult result =
+                        ChartPool.importJson(document, merge, () -> backup(kind));
+                yield new AppliedImport(result.imported(), result.backupFile());
+            }
+            case POINTS -> {
+                PlayerPointService.TransferResult result =
+                        PlayerPointService.importJson(document, merge, () -> backup(kind));
+                yield new AppliedImport(result.imported(), result.backupFile());
+            }
+            case RECORDS -> {
+                RoundRecordService.TransferResult result =
+                        RoundRecordService.importJson(document, merge, () -> backup(kind));
+                yield new AppliedImport(result.imported(), result.backupFile());
+            }
+            case SUBMISSIONS -> {
+                SubmissionService.TransferResult result =
+                        SubmissionService.importJson(document, merge, () -> backup(kind));
+                yield new AppliedImport(result.imported(), result.backupFile());
+            }
+        };
 
         Server.getLogger().info("Imported {} ({} rows, merge={}), previous copy at {}",
-                kind.key(), count, merge, backup);
-        return new ImportResult(count, count, backup);
+                kind.key(), applied.imported(), merge, applied.backupFile());
+        return new ImportResult(applied.imported(), applied.imported(), applied.backupFile());
     }
 
     /** Rejects a document whose shape does not match what the data set expects. */
@@ -165,6 +198,19 @@ public final class DataTransferService {
         }
     }
 
+    private static JsonElement parseDocument(String document) {
+        try (JsonReader reader = new JsonReader(new StringReader(document))) {
+            reader.setStrictness(Strictness.STRICT);
+            JsonElement parsed = GsonUtil.getGson().getAdapter(JsonElement.class).read(reader);
+            if (reader.peek() != JsonToken.END_DOCUMENT) {
+                throw new IllegalArgumentException("JSON 包含多余内容");
+            }
+            return parsed;
+        } catch (IOException | RuntimeException e) {
+            throw new IllegalArgumentException("不是有效的 JSON", e);
+        }
+    }
+
     /** Copies the current file aside so a bad import can be undone. */
     private static String backup(Kind kind) throws IOException {
         Path file = kind.file();
@@ -179,122 +225,6 @@ public final class DataTransferService {
         } while (Files.exists(target));
         Files.copy(file, target);
         return target.toString();
-    }
-
-    private static String mergeDocument(Kind kind, JsonElement incoming) {
-        JsonElement current;
-        try {
-            current = JsonParser.parseString(exportJson(kind));
-        } catch (IOException e) {
-            current = JsonParser.parseString(kind.emptyDocument());
-        }
-
-        JsonElement merged = switch (kind) {
-            case ADMINS -> mergeArrays(current, incoming, null);
-            case POOLS -> wrapPools(mergeArrays(rows(current, "pools"), rows(incoming, "pools"), "id"));
-            case SUBMISSIONS -> wrapSubmissions(mergeArrays(rows(current, "submissions"),
-                    rows(incoming, "submissions"), null));
-            case POINTS -> mergeObjects(current, incoming);
-            case RECORDS -> mergeArrays(current, incoming, "id");
-        };
-        return GsonUtil.getGson().toJson(merged);
-    }
-
-    private static JsonArray rows(JsonElement document, String field) {
-        if (document == null || !document.isJsonObject()) {
-            return new JsonArray();
-        }
-        JsonElement rows = document.getAsJsonObject().get(field);
-        return rows != null && rows.isJsonArray() ? rows.getAsJsonArray() : new JsonArray();
-    }
-
-    private static JsonObject wrapPools(JsonArray pools) {
-        JsonObject wrapped = new JsonObject();
-        wrapped.add("pools", pools);
-        return wrapped;
-    }
-
-    private static JsonObject wrapSubmissions(JsonArray submissions) {
-        JsonObject wrapped = new JsonObject();
-        wrapped.add("submissions", submissions);
-        return wrapped;
-    }
-
-    /** Later rows win on key collision; without a key the arrays are concatenated. */
-    private static JsonArray mergeArrays(JsonElement current, JsonElement incoming, String key) {
-        JsonArray currentRows = current != null && current.isJsonArray()
-                ? current.getAsJsonArray() : rows(current, "pools");
-        JsonArray incomingRows = incoming != null && incoming.isJsonArray()
-                ? incoming.getAsJsonArray() : rows(incoming, "pools");
-
-        JsonArray merged = new JsonArray();
-        if (key == null) {
-            Set<String> seen = new LinkedHashSet<>();
-            for (JsonElement row : incomingRows) {
-                merged.add(row);
-                seen.add(row.toString());
-            }
-            for (JsonElement row : currentRows) {
-                if (seen.add(row.toString())) {
-                    merged.add(row);
-                }
-            }
-            return merged;
-        }
-
-        Set<String> seenKeys = new LinkedHashSet<>();
-        for (JsonElement row : incomingRows) {
-            if (row.isJsonObject()) {
-                seenKeys.add(keyOf(row.getAsJsonObject(), key));
-            }
-            merged.add(row);
-        }
-        for (JsonElement row : currentRows) {
-            if (!row.isJsonObject()) {
-                merged.add(row);
-                continue;
-            }
-            if (seenKeys.add(keyOf(row.getAsJsonObject(), key))) {
-                merged.add(row);
-            }
-        }
-        return merged;
-    }
-
-    private static String keyOf(JsonObject row, String key) {
-        JsonElement value = row.get(key);
-        return value == null || value.isJsonNull() ? row.toString() : value.getAsString();
-    }
-
-    private static JsonObject mergeObjects(JsonElement current, JsonElement incoming) {
-        JsonObject merged = new JsonObject();
-        if (current != null && current.isJsonObject()) {
-            current.getAsJsonObject().entrySet().forEach(entry -> merged.add(entry.getKey(), entry.getValue()));
-        }
-        if (incoming != null && incoming.isJsonObject()) {
-            incoming.getAsJsonObject().entrySet().forEach(entry -> merged.add(entry.getKey(), entry.getValue()));
-        }
-        return merged;
-    }
-
-    private static int countRows(Kind kind, JsonElement document) {
-        return switch (kind) {
-            case ADMINS, RECORDS -> document.isJsonArray() ? document.getAsJsonArray().size() : 0;
-            case POOLS -> rows(document, "pools").size();
-            case SUBMISSIONS -> rows(document, "submissions").size();
-            case POINTS -> document.isJsonObject() ? document.getAsJsonObject().size() : 0;
-        };
-    }
-
-    /** Pushes the file back into memory; without this the running server keeps the old state. */
-    private static void reload(Kind kind) throws IOException {
-        switch (kind) {
-            case ADMINS -> AdminService.reload();
-            case POOLS -> ChartPool.preload();
-            case POINTS -> PlayerPointService.reload();
-            case RECORDS -> RoundRecordService.reload();
-            case SUBMISSIONS -> SubmissionService.preload();
-        }
     }
 
     /** Files available to restore, newest first. */
@@ -313,11 +243,13 @@ public final class DataTransferService {
 
     /** Restores a previously written backup. */
     public static ImportResult restore(Kind kind, String backupName) throws IOException {
-        Path source = BACKUP_DIR.resolve(Path.of(backupName).getFileName().toString());
-        if (!Files.exists(source) || !backupName.startsWith(kind.key() + "-")) {
-            throw new IllegalArgumentException("备份不存在");
+        synchronized (IMPORT_LOCK) {
+            Path source = BACKUP_DIR.resolve(Path.of(backupName).getFileName().toString());
+            if (!Files.exists(source) || !backupName.startsWith(kind.key() + "-")) {
+                throw new IllegalArgumentException("备份不存在");
+            }
+            return importJson(kind, Files.readString(source), false);
         }
-        return importJson(kind, Files.readString(source), false);
     }
 
     private DataTransferService() {

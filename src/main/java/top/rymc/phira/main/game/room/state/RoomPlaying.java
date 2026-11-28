@@ -11,22 +11,27 @@ import top.rymc.phira.main.game.point.PlayerPointService;
 import top.rymc.phira.main.game.record.PhiraRecord;
 import top.rymc.phira.main.game.record.RoundRecordService;
 import top.rymc.phira.main.game.room.local.LocalRoom;
+import top.rymc.phira.main.util.ExecutorServiceManager;
 import top.rymc.phira.main.util.PhiraFetcher;
+import top.rymc.phira.main.util.ThreadFactoryCompat;
 import top.rymc.phira.protocol.data.monitor.judge.JudgeEvent;
 import top.rymc.phira.protocol.data.monitor.touch.TouchFrame;
 import top.rymc.phira.protocol.data.state.GameState;
 import top.rymc.phira.protocol.data.state.Playing;
 import top.rymc.phira.protocol.data.state.SelectChart;
 
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -36,6 +41,22 @@ import java.util.stream.Collectors;
 public final class RoomPlaying extends RoomGameState {
 
     private static final int FORCE_FINISH_NOTICE_SECONDS = 10;
+    private static final long RECORD_CLOCK_SKEW_MILLIS = 60_000;
+    private static final ExecutorService RECOVERY_EXECUTOR = Executors.newFixedThreadPool(
+            2,
+            ThreadFactoryCompat.THREAD_FACTORY_CREATOR.apply("Round-Record-Recovery")
+    );
+    private static final Set<Future<?>> PENDING_SETTLEMENTS = ConcurrentHashMap.newKeySet();
+
+    static {
+        ExecutorServiceManager.registerService(RECOVERY_EXECUTOR);
+    }
+
+    private enum FinishReason {
+        NORMAL,
+        TIMEOUT,
+        ADMIN
+    }
 
     /**
      * Lower bound for the forced end, whatever the room is configured to.
@@ -58,6 +79,7 @@ public final class RoomPlaying extends RoomGameState {
      */
     private final Set<Integer> activePlayerIds = ConcurrentHashMap.newKeySet();
     private final Set<Integer> donePlayerIds = ConcurrentHashMap.newKeySet();
+    private final Set<Integer> submittingPlayerIds = ConcurrentHashMap.newKeySet();
 
     private final Map<Integer, GameRecord> gameRecords = new ConcurrentHashMap<>();
     private final Map<Integer, String> playerNames = new ConcurrentHashMap<>();
@@ -67,7 +89,10 @@ public final class RoomPlaying extends RoomGameState {
     private final Map<Integer, List<JudgeEvent>> judgeEvents = new ConcurrentHashMap<>();
     private final Set<ScheduledFuture<?>> forceFinishTasks = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean roundFinished = new AtomicBoolean(false);
+    private final AtomicBoolean acceptingResults = new AtomicBoolean(true);
     private final AtomicBoolean forceFinishCountdownStarted = new AtomicBoolean(false);
+    private volatile String roundId;
+    private volatile long resultsClosedAt;
     /** When the round went live; stamped into the round record. */
     private final long startedAt = System.currentTimeMillis();
 
@@ -95,7 +120,7 @@ public final class RoomPlaying extends RoomGameState {
 
     @Override
     public void handleLeave(Player player) {
-        if (activePlayerIds.contains(player.getId())) {
+        if (acceptingResults.get() && activePlayerIds.contains(player.getId())) {
             finishPlayer(player, false);
         }
     }
@@ -117,18 +142,22 @@ public final class RoomPlaying extends RoomGameState {
 
     @Override
     public void touchSend(Player player, List<TouchFrame> touchFrames) {
-        this.touchFrames.computeIfAbsent(player.getId(), p -> new CopyOnWriteArrayList<>()).addAll(touchFrames);
+        if (acceptingResults.get() && activePlayerIds.contains(player.getId()) && !donePlayerIds.contains(player.getId())) {
+            this.touchFrames.computeIfAbsent(player.getId(), p -> new CopyOnWriteArrayList<>()).addAll(touchFrames);
+        }
     }
 
     @Override
     public void judgeSend(Player player, List<JudgeEvent> judgeEvents) {
-        this.judgeEvents.computeIfAbsent(player.getId(), p -> new CopyOnWriteArrayList<>()).addAll(judgeEvents);
+        if (acceptingResults.get() && activePlayerIds.contains(player.getId()) && !donePlayerIds.contains(player.getId())) {
+            this.judgeEvents.computeIfAbsent(player.getId(), p -> new CopyOnWriteArrayList<>()).addAll(judgeEvents);
+        }
     }
 
     @Override
     public void abort(Player player) {
         int id = player.getId();
-        if (!activePlayerIds.contains(id) || donePlayerIds.contains(id)) {
+        if (!acceptingResults.get() || !activePlayerIds.contains(id) || donePlayerIds.contains(id)) {
             return;
         }
 
@@ -141,16 +170,67 @@ public final class RoomPlaying extends RoomGameState {
 
     @Override
     public void played(Player player, int recordId) {
-        int id = player.getId();
-        if (!activePlayerIds.contains(id) || donePlayerIds.contains(id)) {
+        if (!room.callStateTask(() -> beginSubmission(player))) {
             return;
         }
 
+        GameRecord record;
         try {
-            GameRecord record = PhiraFetcher.GET_RECORD_INFO.toIntFunction(e -> {
+            record = PhiraFetcher.GET_RECORD_INFO.toIntFunction(e -> {
                 throw GameOperationException.recordNotFound();
             }).apply(recordId);
+        } catch (RuntimeException e) {
+            room.callStateTask(() -> {
+                failSubmission(player);
+                return null;
+            });
+            throw GameOperationException.recordSubmitFailed();
+        }
 
+        room.callStateTask(() -> {
+            acceptRecord(player, record);
+            return null;
+        });
+    }
+
+    private boolean beginSubmission(Player player) {
+        int id = player.getId();
+        if (!acceptingResults.get() || !activePlayerIds.contains(id)
+                || donePlayerIds.contains(id) || !submittingPlayerIds.add(id)) {
+            return false;
+        }
+        return true;
+    }
+
+    private void failSubmission(Player player) {
+        int id = player.getId();
+        submittingPlayerIds.remove(id);
+        if (!acceptingResults.get() || !activePlayerIds.contains(id) || donePlayerIds.contains(id)) {
+            return;
+        }
+        player.operations().ifPresent(op -> op.receiveChat(SYSTEM_PLAYER_ID, "网络错误导致成绩提交失败，本轮将视为放弃。"));
+        broadcastSystemMessage("因网络错误导致 " + player.getName() + " 成绩提交失败，已视为放弃本轮。");
+        broadcast(op -> op.gameAbort(player.getId()));
+        finishPlayer(player, true);
+    }
+
+    private void acceptRecord(Player player, GameRecord record) {
+        int id = player.getId();
+        submittingPlayerIds.remove(id);
+        if (!acceptingResults.get() || !activePlayerIds.contains(id) || donePlayerIds.contains(id)) {
+            return;
+        }
+        if (!isValidRecord(record, id, System.currentTimeMillis() + RECORD_CLOCK_SKEW_MILLIS)) {
+            Server.getLogger().warn("Rejected record in room {}: owner={}, chart={}, time={}",
+                    room.getRoomId(), record == null ? null : record.getPlayer(),
+                    record == null ? null : record.getChart(), record == null ? null : record.getTime());
+            throw GameOperationException.recordMismatch();
+        }
+        if (PlayerPointService.isRecordSettled(record.getId())) {
+            throw GameOperationException.recordAlreadySettled();
+        }
+
+        try {
             playerNames.putIfAbsent(id, player.getName());
             gameRecords.put(id, record);
             savePhiraRecord(player, record);
@@ -162,7 +242,7 @@ public final class RoomPlaying extends RoomGameState {
                     [%s] %s 的分数: %s, 准度: %s%%, 误差: ±%sms, 无暇度分数: %s
                         Perfect: %s, Good: %s, Bad: %s, Miss: %s
                     """,
-                    player.getId(),
+                    id,
                     player.getName(),
                     record.getScore(),
                     record.getAccuracy() * 100,
@@ -176,14 +256,22 @@ public final class RoomPlaying extends RoomGameState {
 
             broadcastSystemMessage(message);
             startForceFinishCountdown();
-        } catch (GameOperationException e) {
-            player.operations().ifPresent(op -> op.receiveChat(SYSTEM_PLAYER_ID, "网络错误导致成绩提交失败，本轮将视为放弃。"));
-            broadcastSystemMessage("因网络错误导致 " + player.getName() + " 成绩提交失败，已视为放弃本轮。");
-            broadcast(op -> op.gameAbort(player.getId()));
-            throw GameOperationException.recordSubmitFailed();
         } finally {
             finishPlayer(player, true);
         }
+    }
+
+    private boolean isValidRecord(GameRecord record, int playerId) {
+        return isValidRecord(record, playerId, 0);
+    }
+
+    private boolean isValidRecord(GameRecord record, int playerId, long notAfter) {
+        if (record == null || record.getPlayer() != playerId || record.getChart() != chart.getId()
+                || record.getTime() == null) {
+            return false;
+        }
+        long recordTime = record.getTime().toInstant().toEpochMilli();
+        return recordTime >= startedAt && (notAfter <= 0 || recordTime <= notAfter);
     }
 
     private void savePhiraRecord(Player player, GameRecord record) {
@@ -222,12 +310,16 @@ public final class RoomPlaying extends RoomGameState {
                 room.getSetting().getForceFinishSeconds());
         if (forceFinishSeconds > FORCE_FINISH_NOTICE_SECONDS) {
             forceFinishTasks.add(TIMER.schedule(
-                    () -> broadcastSystemMessage("本轮游戏将在 " + FORCE_FINISH_NOTICE_SECONDS + " 秒后强制结束。"),
+                    () -> room.runStateTask(() -> broadcastSystemMessage("本轮游戏将在 " + FORCE_FINISH_NOTICE_SECONDS + " 秒后强制结束。")),
                     forceFinishSeconds - FORCE_FINISH_NOTICE_SECONDS,
                     TimeUnit.SECONDS
             ));
         }
-        forceFinishTasks.add(TIMER.schedule(this::forceFinishGame, forceFinishSeconds, TimeUnit.SECONDS));
+        forceFinishTasks.add(TIMER.schedule(
+                () -> room.runStateTask(this::forceFinishGame),
+                forceFinishSeconds,
+                TimeUnit.SECONDS
+        ));
     }
 
     /**
@@ -250,7 +342,7 @@ public final class RoomPlaying extends RoomGameState {
     }
 
     public void forceFinishByServer() {
-        forceFinishGame();
+        room.runStateTask(() -> finishRound(FinishReason.ADMIN));
     }
 
     @Override
@@ -260,7 +352,7 @@ public final class RoomPlaying extends RoomGameState {
     }
 
     private void forceFinishGame() {
-        finishRound();
+        finishRound(FinishReason.TIMEOUT);
     }
 
     private void cancelForceFinishCountdown() {
@@ -279,26 +371,72 @@ public final class RoomPlaying extends RoomGameState {
         }
 
         if (isAllOnlineActivePlayersDone()) {
-            finishRound();
+            finishRound(FinishReason.NORMAL);
         }
     }
 
-    private void finishRound() {
+    private void finishRound(FinishReason reason) {
         if (!roundFinished.compareAndSet(false, true)) {
             return;
         }
 
+        acceptingResults.set(false);
+        resultsClosedAt = System.currentTimeMillis();
+        roundId = RoundRecordService.nextId(room.getRoomId(), resultsClosedAt);
         room.getChartPool().finishPlayingRound(room.getSetting().getRefreshIntervalRounds());
         cancelForceFinishCountdown();
-        recoverMissingRecords();
-        // Logged because an empty round leaves no trace anywhere else, which makes "the round
-        // ended but nothing was recorded" impossible to tell apart from a crash.
-        Server.getLogger().info("Round in {} ended: {} of {} player(s) submitted a record",
-                room.getRoomId(), gameRecords.size(), activePlayerIds.size());
-        broadcastRanking();
-        // No chart argument: the next round has to be voted for again. Carrying this round's chart
-        // over made toProtocol() report it as the new selection, so clients showed the previous
-        // song as already picked before anyone had voted.
+
+        if (reason == FinishReason.ADMIN) {
+            abortIncompletePlayers();
+            transitionToSelectChart();
+            scheduleSettlement(() -> {
+                try {
+                    settleAndArchive(List.of(), true, Map.of(), System.currentTimeMillis());
+                } catch (Exception e) {
+                    Server.getLogger().error("Failed to archive aborted round {} in room {}; closing will continue",
+                            roundId, room.getRoomId(), e);
+                }
+            });
+            Server.getLogger().info("Round in {} was force ended and scheduled as aborted", room.getRoomId());
+            return;
+        }
+
+        Map<Integer, GameRecord> records = new LinkedHashMap<>(gameRecords);
+        Map<Integer, String> names = new LinkedHashMap<>(playerNames);
+        transitionToSelectChart();
+
+        scheduleSettlement(() -> {
+            try {
+                recoverMissingRecords(records, names);
+            } catch (Exception e) {
+                Server.getLogger().warn("Could not recover missing records in room {}: {}", room.getRoomId(), e.getMessage());
+            }
+            settleSnapshot(records, names, reason);
+        });
+    }
+
+    private void scheduleSettlement(Runnable task) {
+        CompletableFuture<Void> settlement = CompletableFuture.runAsync(task, RECOVERY_EXECUTOR);
+        PENDING_SETTLEMENTS.add(settlement);
+        settlement.whenComplete((ignored, error) -> PENDING_SETTLEMENTS.remove(settlement));
+    }
+
+    private void abortIncompletePlayers() {
+        for (int playerId : activePlayerIds) {
+            if (donePlayerIds.contains(playerId)) {
+                continue;
+            }
+            room.getPlayerManager().getPlayers().stream()
+                    .filter(player -> player.getId() == playerId && player.isOnline())
+                    .forEach(player -> player.operations().ifPresent(op -> {
+                        op.gameAbort(playerId);
+                        op.enterState(new SelectChart(chart.getId()));
+                    }));
+            donePlayerIds.add(playerId);
+        }
+    }
+
+    private void transitionToSelectChart() {
         RoomSelectChart state = new RoomSelectChart(room, stateUpdater);
         for (Player player : room.getPlayerManager().getPlayers()) {
             if (player.isOnline()) {
@@ -311,6 +449,44 @@ public final class RoomPlaying extends RoomGameState {
         state.activate();
     }
 
+    private void settleSnapshot(Map<Integer, GameRecord> records, Map<Integer, String> names, FinishReason reason) {
+        Server.getLogger().info("Round in {} ended: {} of {} player(s) submitted a record ({})",
+                room.getRoomId(), records.size(), activePlayerIds.size(), reason);
+        try {
+            RankingPresentation presentation = settleRanking(records, names);
+            if (presentation != null) {
+                room.runStateTask(() -> presentRanking(presentation));
+            }
+        } catch (Exception e) {
+            Server.getLogger().error("Failed to settle round {} in room {}; it remains in the recovery ledger",
+                    roundId, room.getRoomId(), e);
+        }
+    }
+
+    public static void awaitPendingSettlements(long timeoutSeconds) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds);
+        for (Future<?> settlement : List.copyOf(PENDING_SETTLEMENTS)) {
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0) {
+                return;
+            }
+            try {
+                settlement.get(remaining, TimeUnit.NANOSECONDS);
+            } catch (Exception e) {
+                return;
+            }
+        }
+    }
+
+    public static void shutdownRecoveryExecutor() {
+        RECOVERY_EXECUTOR.shutdownNow();
+        try {
+            RECOVERY_EXECUTOR.awaitTermination(5, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     /**
      * Pulls scores from Phira for players whose submission packet never arrived.
      *
@@ -319,47 +495,41 @@ public final class RoomPlaying extends RoomGameState {
      * were created after this round started are accepted, so an earlier play of the same chart
      * cannot be mistaken for this one.
      */
-    private void recoverMissingRecords() {
-        int chartId = chart.getId();
+    private void recoverMissingRecords(Map<Integer, GameRecord> records, Map<Integer, String> names) {
         for (int playerId : activePlayerIds) {
-            if (gameRecords.containsKey(playerId)) {
+            if (records.containsKey(playerId)) {
                 continue;
             }
             try {
                 for (GameRecord candidate : PhiraFetcher.GET_RECENT_RECORDS.apply(playerId)) {
-                    if (candidate.getChart() != chartId || candidate.getTime() == null) {
+                    if (!isValidRecord(candidate, playerId, resultsClosedAt)) {
                         continue;
                     }
-                    if (candidate.getTime().toInstant().toEpochMilli() < startedAt) {
-                        continue;
-                    }
-                    gameRecords.put(playerId, candidate);
+                    records.put(playerId, candidate);
                     String name = room.getPlayerManager().getPlayers().stream()
                             .filter(player -> player.getId() == playerId)
                             .map(Player::getName)
                             .findFirst()
                             .orElse("#" + playerId);
-                    playerNames.putIfAbsent(playerId, name);
+                    names.putIfAbsent(playerId, name);
                     Server.getLogger().info("Recovered record {} for {} (score {}) from Phira",
                             candidate.getId(), name, candidate.getScore());
-                    broadcastSystemMessage(name + " 的成绩已从 Phira 同步：" + candidate.getScore());
                     break;
                 }
-            } catch (IOException e) {
+            } catch (Exception e) {
                 Server.getLogger().warn("Could not recover record for player {}: {}", playerId, e.getMessage());
             }
         }
     }
 
-    private void broadcastRanking() {
-        if (gameRecords.isEmpty()) {
-            // Still record the round: a round that ended with nobody scoring is still a round that
-            // happened, and without this the history silently skips it.
-            recordRound(List.of());
-            return;
+    private RankingPresentation settleRanking(Map<Integer, GameRecord> records, Map<Integer, String> names) {
+        long finishedAt = System.currentTimeMillis();
+        if (records.isEmpty()) {
+            settleAndArchive(List.of(), false, Map.of(), finishedAt);
+            return null;
         }
 
-        List<Map.Entry<Integer, GameRecord>> ranking = gameRecords.entrySet().stream()
+        List<Map.Entry<Integer, GameRecord>> ranking = records.entrySet().stream()
                 .sorted(Map.Entry.<Integer, GameRecord>comparingByValue(
                                 Comparator.comparingInt(GameRecord::getScore).reversed()
                                         .thenComparing(Comparator.comparingDouble(GameRecord::getAccuracy).reversed())
@@ -368,9 +538,9 @@ public final class RoomPlaying extends RoomGameState {
                 )
                 .toList();
 
-        // Phase 1: decide the ranks and award the whole round in one batch, so the shared
-        // ranking cache is invalidated once instead of once per player.
+        boolean awardPoints = records.size() >= 2 || activePlayerIds.size() == 1;
         List<RankedPlayer> ranked = new ArrayList<>(ranking.size());
+        Map<Integer, PlayerPointService.RoundStats> stats = new LinkedHashMap<>();
         int rank = 0;
         GameRecord previous = null;
         for (int i = 0; i < ranking.size(); i++) {
@@ -379,26 +549,39 @@ public final class RoomPlaying extends RoomGameState {
             if (previous == null || compareRecord(record, previous) != 0) {
                 rank = i + 1;
             }
-            ranked.add(new RankedPlayer(entry.getKey(), nameOf(entry.getKey()), record, rank,
-                    getPointsByRank(rank)));
+            ranked.add(new RankedPlayer(entry.getKey(), nameOf(names, entry.getKey()), record, rank,
+                    awardPoints ? getPointsByRank(rank) : 0));
+            stats.put(entry.getKey(), new PlayerPointService.RoundStats(
+                    true, awardPoints && rank == 1, finishedAt, record.getId()));
             previous = record;
         }
 
-        Map<Integer, Integer> gainedByPlayerId = new LinkedHashMap<>();
-        Map<Integer, String> nameByPlayerId = new LinkedHashMap<>();
-        ranked.forEach(entry -> {
-            gainedByPlayerId.put(entry.playerId(), entry.gainedPoints());
-            nameByPlayerId.put(entry.playerId(), entry.name());
-        });
-        Map<Integer, Integer> totals = PlayerPointService.addPointsBatch(gainedByPlayerId, nameByPlayerId);
+        List<RoundRecord.PlayerResult> draftResults = ranked.stream()
+                .map(entry -> new RoundRecord.PlayerResult(
+                        entry.playerId(),
+                        entry.name(),
+                        entry.rank(),
+                        entry.record().getScore(),
+                        entry.record().getAccuracy(),
+                        entry.record().getStd(),
+                        entry.gainedPoints(),
+                        0
+                ))
+                .toList();
+        PlayerPointService.SettlementResult settlement = settleAndArchive(draftResults, false, stats, finishedAt);
+        Map<Integer, Integer> totals = settlement.totals();
 
-        // Phase 2: publish, then store the round once everyone's total is final.
-        long finishedAt = System.currentTimeMillis();
-        List<RoundRecord.PlayerResult> results = new ArrayList<>(ranked.size());
+        return new RankingPresentation(List.copyOf(ranked), totals);
+    }
+
+    private void presentRanking(RankingPresentation presentation) {
+        if (room.isClosing()) {
+            return;
+        }
         broadcastSystemMessage(MESSAGE_SEPARATOR);
         broadcastSystemMessage("本轮排名");
-        for (RankedPlayer entry : ranked) {
-            int totalPoints = totals.getOrDefault(entry.playerId(), 0);
+        for (RankedPlayer entry : presentation.ranked()) {
+            int totalPoints = presentation.totals().getOrDefault(entry.playerId(), 0);
             broadcastSystemMessage(String.format(
                     "%d. %s - 分数: %s, 准度: %s%%, 误差: ±%sms, 积分: +%s, 总积分: %s",
                     entry.rank(),
@@ -409,39 +592,34 @@ public final class RoomPlaying extends RoomGameState {
                     entry.gainedPoints(),
                     totalPoints
             ));
-            results.add(new RoundRecord.PlayerResult(
-                    entry.playerId(),
-                    entry.name(),
-                    entry.rank(),
-                    entry.record().getScore(),
-                    entry.record().getAccuracy(),
-                    entry.record().getStd(),
-                    entry.gainedPoints(),
-                    totalPoints
-            ));
         }
         broadcastSystemMessage(MESSAGE_SEPARATOR);
-
-        recordRound(results);
     }
 
-    /** Appends the round to the permanent history. Safe to call with no results. */
-    private void recordRound(List<RoundRecord.PlayerResult> results) {
-        long finishedAt = System.currentTimeMillis();
-        RoundRecordService.append(new RoundRecord(
-                RoundRecordService.nextId(room.getRoomId(), finishedAt),
+    private PlayerPointService.SettlementResult settleAndArchive(List<RoundRecord.PlayerResult> results,
+                                                                  boolean aborted,
+                                                                  Map<Integer, PlayerPointService.RoundStats> stats,
+                                                                  long finishedAt) {
+        RoundRecord draft = new RoundRecord(
+                roundId,
                 room.getRoomId(),
                 chart.getId(),
                 chart.getName(),
                 startedAt,
                 finishedAt,
-                List.copyOf(results)
-        ));
+                List.copyOf(results),
+                aborted
+        );
+        PlayerPointService.SettlementResult settlement = PlayerPointService.settleRound(roundId, draft, stats);
+        if (settlement.needsArchive()) {
+            PlayerPointService.archiveRound(roundId);
+        }
+        return settlement;
     }
 
     /** Falls back to the id when the player already left, so the ranking row is never blank. */
-    private String nameOf(int playerId) {
-        String name = playerNames.get(playerId);
+    private String nameOf(Map<Integer, String> names, int playerId) {
+        String name = names.get(playerId);
         if (name != null) {
             return name;
         }
@@ -453,6 +631,9 @@ public final class RoomPlaying extends RoomGameState {
     }
 
     private record RankedPlayer(int playerId, String name, GameRecord record, int rank, int gainedPoints) {
+    }
+
+    private record RankingPresentation(List<RankedPlayer> ranked, Map<Integer, Integer> totals) {
     }
 
     private int compareRecord(GameRecord a, GameRecord b) {

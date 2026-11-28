@@ -28,6 +28,7 @@ import top.rymc.phira.main.game.room.local.LocalRoom;
 import top.rymc.phira.main.game.room.local.LocalRoomBuilder;
 import top.rymc.phira.main.game.room.state.RoomGameState;
 import top.rymc.phira.main.game.room.state.RoomPlaying;
+import top.rymc.phira.main.game.room.state.RoomSelectChart;
 import top.rymc.phira.main.game.room.state.RoomWaitForReady;
 import top.rymc.phira.main.util.GsonUtil;
 import top.rymc.phira.main.util.PhiraFetcher;
@@ -127,6 +128,7 @@ public final class ApiServer {
         config.routes.get("/api/v1/room/{id}", ApiServer::handleRoomGet);
         config.routes.delete("/api/v1/room/{id}", ApiServer::handleRoomDelete);
         config.routes.post("/api/v1/room/{id}/end", ApiServer::handleRoomEnd);
+        config.routes.post("/api/v1/room/{id}/close", ApiServer::handleRoomClose);
         config.routes.post("/api/v1/room/{id}/say", ApiServer::handleRoomSay);
         config.routes.post("/api/v1/broadcast", ApiServer::handleBroadcast);
         config.routes.get("/api/v1/room/{id}/pool", ApiServer::handleRoomPoolGet);
@@ -394,6 +396,14 @@ public final class ApiServer {
         }
 
         LocalRoom.RoomSetting setting = room.getSetting();
+        int nextMinPlayer = body.minPlayer() == null ? setting.getMinPlayer() : body.minPlayer();
+        int nextMaxPlayer = body.maxPlayer() == null ? setting.getMaxPlayer() : body.maxPlayer();
+        if (nextMinPlayer <= 0 || nextMaxPlayer <= 0) {
+            throw new ApiException(400, "玩家数必须大于 0");
+        }
+        if (nextMinPlayer > nextMaxPlayer) {
+            throw new ApiException(400, "minPlayer 不能大于 maxPlayer");
+        }
         if (body.live() != null) {
             setting.setLive(body.live());
         }
@@ -500,7 +510,59 @@ public final class ApiServer {
         }
         state.forceFinishByServer();
         Server.getLogger().info("HTTP force end room: {}", room.getRoomId());
-        ctx.json(Map.of("ok", true));
+        ctx.json(Map.of("ok", true, "aborted", true));
+    }
+
+    private static void handleRoomClose(Context ctx) {
+        requireAdmin(ctx);
+        String roomId = ctx.pathParam("id");
+        if (!ROOM_ID_PATTERN.matcher(roomId).matches()) {
+            throw new ApiException(400, "房间 ID 不合法");
+        }
+        Room room = RoomManager.findRoom(roomId);
+        if (room == null) {
+            ctx.json(Map.of("ok", true, "roomId", roomId, "kickedPlayers", 0, "kickedMonitors", 0, "alreadyClosed", true));
+            return;
+        }
+        if (!(room instanceof LocalRoom localRoom)) {
+            throw new ApiException(400, "只能关闭本地房间");
+        }
+        CloseRoomBody body = bodyOrNull(ctx, CloseRoomBody.class);
+        String reason = body == null ? null : normalizeCloseReason(body.reason());
+        LocalRoom.CloseResult result = localRoom.forceClose(reason);
+        RoomStore.save();
+        boolean persisted = RoomStore.flush();
+        if (!persisted) {
+            Server.getLogger().warn("Room {} closed but RoomStore flush failed", roomId);
+        }
+        Server.getLogger().info("HTTP close room {}: players={}, monitors={}, alreadyClosed={}, persisted={}",
+                roomId, result.players(), result.monitors(), result.alreadyClosed(), persisted);
+        ctx.json(Map.of(
+                "ok", true,
+                "roomId", roomId,
+                "kickedPlayers", result.players(),
+                "kickedMonitors", result.monitors(),
+                "alreadyClosed", result.alreadyClosed()
+        ));
+    }
+
+    private static RoomChartPool.SwitchMode parseSwitchMode(String value) {
+        if (value == null || value.isBlank()) {
+            return RoomChartPool.SwitchMode.NEXT_REFRESH;
+        }
+        try {
+            return RoomChartPool.SwitchMode.valueOf(value.trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            throw new ApiException(400, "未知谱池切换模式：" + value);
+        }
+    }
+
+    private static String normalizeCloseReason(String reason) {
+        if (reason == null || reason.isBlank()) {
+            return null;
+        }
+        String normalized = reason.strip().replaceAll("[\\r\\n]+", " ");
+        return normalized.length() > MAX_CHAT_LENGTH ? normalized.substring(0, MAX_CHAT_LENGTH) : normalized;
     }
 
     /** Pushes an operator message into one room; clients render it as a system message. */
@@ -618,9 +680,10 @@ public final class ApiServer {
         int offset = Math.max(0, (int) queryDouble(ctx, "offset", 0));
 
         Map<String, Object> result = new LinkedHashMap<>();
-        result.put("total", RoundRecordService.size());
-        result.put("records", RoundRecordService.query(limit, offset,
-                        blankToNull(ctx.queryParam("roomId")), queryIntOrNull(ctx, "playerId"))
+        String roomId = blankToNull(ctx.queryParam("roomId"));
+        Integer playerId = queryIntOrNull(ctx, "playerId");
+        result.put("total", RoundRecordService.count(roomId, playerId));
+        result.put("records", RoundRecordService.query(limit, offset, roomId, playerId)
                 .stream().map(ApiServer::recordJson).toList());
         ctx.json(Map.of("ok", true, "result", result));
     }
@@ -643,9 +706,17 @@ public final class ApiServer {
     }
 
     private static void handlePointRanking(Context ctx) {
-        requireAdmin(ctx);
-        ctx.json(Map.of("ok", true, "ranking", PlayerPointService.getRankingSnapshot(queryLimit(ctx))
-                .stream().map(ApiServer::rankEntryJson).toList()));
+        int userId = requireAdmin(ctx);
+        int limit = queryLimit(ctx);
+        int offset = Math.max(0, (int) queryDouble(ctx, "offset", 0));
+        PlayerPointService.RankingPage page = PlayerPointService.getRankingSnapshot(limit, offset);
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("ok", true);
+        result.put("ranking", page.entries().stream().map(ApiServer::rankEntryJson).toList());
+        result.put("total", page.total());
+        result.put("updatedAt", PlayerPointService.getUpdatedAt());
+        result.put("self", PlayerPointService.getRankEntry(userId).map(ApiServer::rankEntryJson).orElse(null));
+        ctx.json(result);
     }
 
     // Stored as snake_case on disk, but the HTTP contract is camelCase like every other endpoint.
@@ -658,6 +729,7 @@ public final class ApiServer {
         json.put("chartName", record.chartName());
         json.put("startedAt", record.startedAt());
         json.put("finishedAt", record.finishedAt());
+        json.put("aborted", record.aborted());
         json.put("results", record.results().stream().map(ApiServer::playerResultJson).toList());
         return json;
     }
@@ -692,6 +764,9 @@ public final class ApiServer {
         json.put("name", entry.name());
         json.put("points", entry.points());
         json.put("rank", entry.rank());
+        json.put("validRounds", entry.validRounds());
+        json.put("wins", entry.wins());
+        json.put("lastPlayedAt", entry.lastPlayedAt() > 0 ? entry.lastPlayedAt() : null);
         return json;
     }
 
@@ -719,12 +794,22 @@ public final class ApiServer {
             throw new ApiException(400, "请检查是否传入了错误的格式");
         }
         try {
-            room.getChartPool().switchPool(body.poolId());
+            RoomChartPool.SwitchMode mode = parseSwitchMode(body.mode());
+            room.callStateTask(() -> {
+                if (mode == RoomChartPool.SwitchMode.IMMEDIATE && !(room.getCurrentState() instanceof RoomSelectChart state)) {
+                    throw new ApiException(409, "只有选谱阶段可以立即切换谱池");
+                }
+                room.getChartPool().switchPool(body.poolId(), mode);
+                if (mode == RoomChartPool.SwitchMode.IMMEDIATE && room.getCurrentState() instanceof RoomSelectChart state) {
+                    state.reloadCurrentPool();
+                }
+                return null;
+            });
         } catch (IllegalArgumentException e) {
             throw new ApiException(400, e.getMessage());
         }
-        Server.getLogger().info("HTTP switch room {} pending pool to {}", room.getRoomId(), body.poolId());
-        ctx.json(Map.of("ok", true));
+        Server.getLogger().info("HTTP switch room {} pool to {} with {}", room.getRoomId(), body.poolId(), body.mode());
+        ctx.json(Map.of("ok", true, "pool", poolStatus(room)));
     }
 
     private static void handleRoomPoolFavorite(Context ctx) {
@@ -1348,11 +1433,16 @@ public final class ApiServer {
         ChartPool.PoolSnapshot current = pool.getCurrentPoolSnapshot();
         Map<String, Object> status = new LinkedHashMap<>();
         status.put("currentPool", poolSnapshot(current));
+        status.put("currentPoolId", current.id());
         status.put("pools", pool.getPools().stream().map(ApiServer::poolSnapshot).toList());
         status.put("pendingPoolId", pool.getPendingPoolId());
+        status.put("pendingMode", pool.getPendingMode());
         status.put("favoriteId", current.favoriteId());
         status.put("finishedRoundsSinceRefresh", pool.getFinishedRoundsSinceRefresh());
         status.put("refreshIntervalRounds", room.getSetting().getRefreshIntervalRounds());
+        status.put("roundsPerStay", pool.resolveRoundsPerStay(room.getSetting().getRefreshIntervalRounds()));
+        status.put("nextRefreshAfterRounds", pool.getNextRefreshAfterRounds(room.getSetting().getRefreshIntervalRounds()));
+        status.put("rotationEnabled", pool.isRotationEnabled());
         status.put("effectiveRoundsPerStay", pool.resolveRoundsPerStay(room.getSetting().getRefreshIntervalRounds()));
         return status;
     }
@@ -1405,7 +1495,10 @@ public final class ApiServer {
     ) {
     }
 
-    public record SwitchPoolBody(@SerializedName("poolId") int poolId) {
+    public record SwitchPoolBody(@SerializedName("poolId") int poolId, @SerializedName("mode") String mode) {
+    }
+
+    public record CloseRoomBody(@SerializedName("reason") String reason) {
     }
 
     public record FavoriteBody(@SerializedName("favoriteId") Integer favoriteId) {

@@ -7,6 +7,7 @@ import top.rymc.phira.main.Server;
 import top.rymc.phira.main.game.i18n.I18nService;
 import top.rymc.phira.main.game.player.local.LocalPlayer;
 import top.rymc.phira.main.game.room.Room;
+import top.rymc.phira.main.game.room.local.LocalRoom;
 import top.rymc.phira.main.game.room.holder.SuspendableRoomHolder;
 import top.rymc.phira.main.game.exception.session.ResumeFailedException;
 import top.rymc.phira.main.game.exception.session.SuspendFailedException;
@@ -80,6 +81,9 @@ public class LocalSessionManager {
         }
 
         Room room = roomHolder.getRoom();
+        if (room instanceof LocalRoom localRoom && localRoom.isClosing()) {
+            throw new SuspendFailedException();
+        }
         if (room.containsMonitor(player)) {
             room.leave(player);
         }
@@ -88,13 +92,17 @@ public class LocalSessionManager {
             throw new SuspendFailedException();
         }
 
-        SUSPENDED.compute(player.getId(), (id, oldSession) -> {
+        RoomGameState state = room.getView().getState();
+        if (state instanceof RoomWaitForReady) {
+            room.getOperation().cancelReady(player);
+        } else if (state instanceof RoomPlaying) {
+            room.getOperation().abort(player);
+        }
 
-            RoomGameState state = room.getView().getState();
-            if (state instanceof RoomWaitForReady) {
-                room.getOperation().cancelReady(player);
-            } else if (state instanceof RoomPlaying) {
-                room.getOperation().abort(player);
+        SuspendedRoomSession newSession = new SuspendedRoomSession(player);
+        SuspendedRoomSession suspended = SUSPENDED.compute(player.getId(), (id, oldSession) -> {
+            if ((room instanceof LocalRoom localRoom && localRoom.isClosing()) || !room.containsPlayer(player)) {
+                return null;
             }
 
             if (oldSession != null && oldSession.timeout != null) {
@@ -102,15 +110,28 @@ public class LocalSessionManager {
                 oldSession.timeout.cancel(false);
             }
 
-            SuspendedRoomSession newSession = new SuspendedRoomSession(player);
-
             newSession.timeout = TIMER.schedule(
                     () -> forceLeave(id, newSession, remover),
                     suspendTimeoutMillis,
                     TimeUnit.MILLISECONDS
             );
-
             return newSession;
+        });
+        if (suspended == null) {
+            throw new SuspendFailedException();
+        }
+    }
+
+    public static void clearRoom(Room room) {
+        SUSPENDED.entrySet().removeIf(entry -> {
+            SuspendedRoomSession session = entry.getValue();
+            if (session.player.getRoom().filter(candidate -> candidate == room).isEmpty()) {
+                return false;
+            }
+            if (session.timeout != null) {
+                session.timeout.cancel(false);
+            }
+            return true;
         });
     }
 

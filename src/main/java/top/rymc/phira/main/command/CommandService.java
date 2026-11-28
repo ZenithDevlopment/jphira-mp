@@ -9,6 +9,7 @@ import top.rymc.phira.main.game.player.PlayerManager;
 import top.rymc.phira.main.game.room.Room;
 import top.rymc.phira.main.game.room.RoomManager;
 import top.rymc.phira.main.game.room.RoomSnapshot;
+import top.rymc.phira.main.game.room.RoomStore;
 import top.rymc.phira.main.game.room.chart.ChartIndex;
 import top.rymc.phira.main.game.room.chart.ChartPool;
 import top.rymc.phira.main.game.room.chart.PoolCategory;
@@ -113,6 +114,10 @@ public class CommandService extends SimpleTerminalConsole {
                     forceEndRoom(roomId);
                     return;
                 }
+                if (args[2].equalsIgnoreCase("close")) {
+                    forceCloseRoom(roomId, args.length > 3 ? String.join(" ", Arrays.copyOfRange(args, 3, args.length)) : null);
+                    return;
+                }
                 if (args[2].equalsIgnoreCase("config")) {
                     if (args.length == 5) {
                         setRoomConfig(roomId, args[3], args[4]);
@@ -121,7 +126,11 @@ public class CommandService extends SimpleTerminalConsole {
                 }
                 if (args[2].equalsIgnoreCase("pool")) {
                     if (args.length == 5 && args[3].equalsIgnoreCase("switch")) {
-                        switchRoomPool(roomId, parseInt(args[4]));
+                        switchRoomPool(roomId, parseInt(args[4]), RoomChartPool.SwitchMode.NEXT_REFRESH);
+                        return;
+                    }
+                    if (args.length == 6 && args[3].equalsIgnoreCase("switch")) {
+                        switchRoomPool(roomId, parseInt(args[4]), RoomChartPool.SwitchMode.valueOf(args[5].toUpperCase(Locale.ROOT)));
                         return;
                     }
                     if (args.length == 5 && args[3].equalsIgnoreCase("favorite")) {
@@ -131,7 +140,7 @@ public class CommandService extends SimpleTerminalConsole {
                 }
             }
 
-            logger.warn("Usage: room list | room create <id> [poolId...] | room remove <id> | room <id> end | room <id> config <key> <value> | room <id> pool switch <poolId> | room <id> pool favorite <favoriteId|none>");
+            logger.warn("Usage: room list | room create <id> [poolId...] | room remove <id> | room <id> end | room <id> close [reason...] | room <id> config <key> <value> | room <id> pool switch <poolId> [NEXT_REFRESH|NEXT_ROUND|IMMEDIATE] | room <id> pool favorite <favoriteId|none>");
         } catch (Exception e) {
             logger.warn("Room command failed: {}", e.getMessage());
         }
@@ -247,7 +256,8 @@ public class CommandService extends SimpleTerminalConsole {
             throw new IllegalArgumentException("Room is not empty, cannot remove");
         }
 
-        RoomManager.removeRoom(roomId);
+        room.destroy();
+        RoomStore.save();
         logger.info("Removed room {}", roomId);
     }
 
@@ -258,6 +268,22 @@ public class CommandService extends SimpleTerminalConsole {
         }
         state.forceFinishByServer();
         logger.info("Force ended current game in room {}", roomId);
+    }
+
+    private void forceCloseRoom(String roomId, String reason) {
+        Room room = RoomManager.findRoom(roomId);
+        if (room == null) {
+            logger.info("Room {} is already closed", roomId);
+            return;
+        }
+        if (!(room instanceof LocalRoom localRoom)) {
+            throw new IllegalArgumentException("Only local rooms can be closed");
+        }
+        LocalRoom.CloseResult result = localRoom.forceClose(reason);
+        RoomStore.save();
+        boolean persisted = RoomStore.flush();
+        logger.info("Closed room {} (players={}, monitors={}, alreadyClosed={}, persisted={})",
+                roomId, result.players(), result.monitors(), result.alreadyClosed(), persisted);
     }
 
     private void setRoomConfig(String roomId, String key, String value) {
@@ -308,10 +334,19 @@ public class CommandService extends SimpleTerminalConsole {
         logger.info("Room {} config {} = {}", roomId, key, value);
     }
 
-    private void switchRoomPool(String roomId, int poolId) {
+    private void switchRoomPool(String roomId, int poolId, RoomChartPool.SwitchMode mode) {
         LocalRoom room = requireLocalRoom(roomId);
-        room.getChartPool().switchPool(poolId);
-        logger.info("Room {} pending pool set to {}", roomId, poolId);
+        room.callStateTask(() -> {
+            if (mode == RoomChartPool.SwitchMode.IMMEDIATE && !(room.getCurrentState() instanceof RoomSelectChart state)) {
+                throw new IllegalArgumentException("IMMEDIATE pool switch is only allowed during SelectChart");
+            }
+            room.getChartPool().switchPool(poolId, mode);
+            if (mode == RoomChartPool.SwitchMode.IMMEDIATE && room.getCurrentState() instanceof RoomSelectChart state) {
+                state.reloadCurrentPool();
+            }
+            return null;
+        });
+        logger.info("Room {} pool switch to {} scheduled with {}", roomId, poolId, mode);
     }
 
     private void setRoomPoolFavorite(String roomId, String value) {

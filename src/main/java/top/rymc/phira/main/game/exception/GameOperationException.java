@@ -36,6 +36,10 @@ public class GameOperationException extends RuntimeException {
         return new GameOperationException("error.room_already_exists");
     }
 
+    public static GameOperationException roomClosed() {
+        return new GameOperationException("房间已关闭");
+    }
+
     /** Spelled out rather than a message key: the cap is an operator setting, not a game rule. */
     public static GameOperationException roomLimitReached(int maxRooms) {
         return new GameOperationException("服务器房间数已达上限（" + maxRooms + "），无法继续创建。");
@@ -59,6 +63,18 @@ public class GameOperationException extends RuntimeException {
 
     public static GameOperationException recordSubmitFailed() {
         return new GameOperationException("成绩提交失败，请稍后重试");
+    }
+
+    public static GameOperationException recordMismatch() {
+        return new GameOperationException("成绩不属于当前玩家、谱面或本轮");
+    }
+
+    public static GameOperationException recordAlreadySettled() {
+        return new GameOperationException("该成绩已经结算过，不能重复使用");
+    }
+
+    public static GameOperationException rateLimited() {
+        return new GameOperationException("操作过于频繁，请稍后再试");
     }
 
     public static GameOperationException chartPoolUnavailable() {

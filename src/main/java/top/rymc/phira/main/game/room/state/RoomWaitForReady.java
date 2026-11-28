@@ -132,10 +132,18 @@ public final class RoomWaitForReady extends RoomGameState {
 
         for (int seconds : NOTICE_SECONDS) {
             if (seconds <= countdownSeconds) {
-                countdownTasks.add(TIMER.schedule(() -> noticeCountdown(seconds), countdownSeconds - seconds, TimeUnit.SECONDS));
+                countdownTasks.add(TIMER.schedule(
+                        () -> room.runStateTask(() -> noticeCountdown(seconds)),
+                        countdownSeconds - seconds,
+                        TimeUnit.SECONDS
+                ));
             }
         }
-        countdownTasks.add(TIMER.schedule(this::finishCountdown, countdownSeconds, TimeUnit.SECONDS));
+        countdownTasks.add(TIMER.schedule(
+                () -> room.runStateTask(this::finishCountdown),
+                countdownSeconds,
+                TimeUnit.SECONDS
+        ));
     }
 
     private void noticeCountdown(int seconds) {

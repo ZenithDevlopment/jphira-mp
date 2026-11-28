@@ -142,7 +142,7 @@ public class PlayHandler extends SimpleServerBoundPacketHandler implements Playe
 
     private void sendPointSummary() {
         PlayerPointService.PointSummary point = PlayerPointService.getSummary(player);
-        player.getConnection().sendChat("当前积分：" + point.points() + "，积分排名：#" + point.rank());
+        player.getConnection().sendChat("当前积分：" + point.points() + (point.rank() > 0 ? "，积分排名：#" + point.rank() : "，暂未上榜"));
     }
 
     private void sendPointRanking() {
@@ -153,7 +153,7 @@ public class PlayHandler extends SimpleServerBoundPacketHandler implements Playe
         for (String line : PlayerPointService.getTopRankingLines(10)) {
             player.getConnection().sendChat(line);
         }
-        player.getConnection().sendChat("你的积分：" + point.points() + "，积分排名：#" + point.rank());
+        player.getConnection().sendChat("你的积分：" + point.points() + (point.rank() > 0 ? "，积分排名：#" + point.rank() : "，暂未上榜"));
         player.getConnection().sendChat("————————————————————————————————————————");
     }
 

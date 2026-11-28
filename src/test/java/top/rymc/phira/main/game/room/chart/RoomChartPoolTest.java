@@ -66,6 +66,39 @@ class RoomChartPoolTest {
     }
 
     @Test
+    void aNextRoundSwitchIsAppliedBeforeTheNextSelection() {
+        RoomChartPool pool = new RoomChartPool(List.of(pool(1, 5), pool(2, 5)));
+        pool.switchPool(2, RoomChartPool.SwitchMode.NEXT_ROUND);
+
+        assertThat(pool.getCurrentPoolSnapshot().id()).isEqualTo(1);
+        assertThat(pool.getPendingMode()).isEqualTo(RoomChartPool.SwitchMode.NEXT_ROUND);
+        assertThat(pool.getNextRefreshAfterRounds(9)).isEqualTo(1);
+
+        pool.beginRound();
+        assertThat(pool.getCurrentPoolSnapshot().id()).isEqualTo(2);
+        assertThat(pool.getPendingPoolId()).isNull();
+    }
+
+    @Test
+    void anImmediateSwitchTakesEffectAtOnce() {
+        RoomChartPool pool = new RoomChartPool(List.of(pool(1, 5), pool(2, 5)));
+        pool.switchPool(2, RoomChartPool.SwitchMode.IMMEDIATE);
+
+        assertThat(pool.getCurrentPoolSnapshot().id()).isEqualTo(2);
+        assertThat(pool.getFinishedRoundsSinceRefresh()).isZero();
+        assertThat(pool.getPendingPoolId()).isNull();
+    }
+
+    @Test
+    void aSinglePoolIsExplicitlyNotARotation() {
+        RoomChartPool pool = new RoomChartPool(List.of(pool(1, 1)));
+        pool.finishPlayingRound(1);
+
+        assertThat(pool.isRotationEnabled()).isFalse();
+        assertThat(pool.getCurrentPoolSnapshot().id()).isEqualTo(1);
+    }
+
+    @Test
     void switchingOutsideTheFrozenListIsRefused() {
         RoomChartPool pool = new RoomChartPool(List.of(pool(1, 5)));
         assertThatThrownBy(() -> pool.switchPool(99)).isInstanceOf(IllegalArgumentException.class);

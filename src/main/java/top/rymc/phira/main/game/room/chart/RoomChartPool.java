@@ -17,9 +17,16 @@ import java.util.List;
  */
 public final class RoomChartPool {
 
+    public enum SwitchMode {
+        NEXT_REFRESH,
+        NEXT_ROUND,
+        IMMEDIATE
+    }
+
     private final List<ChartPool.PoolSnapshot> pools;
     private ChartPool.PoolSnapshot currentPool;
     private Integer pendingPoolId;
+    private SwitchMode pendingMode = SwitchMode.NEXT_REFRESH;
     private int finishedRoundsSinceRefresh;
 
     public RoomChartPool(List<ChartPool.PoolSnapshot> pools) {
@@ -47,18 +54,56 @@ public final class RoomChartPool {
         return pendingPoolId;
     }
 
+    public synchronized SwitchMode getPendingMode() {
+        return pendingPoolId == null ? null : pendingMode;
+    }
+
     public synchronized int getFinishedRoundsSinceRefresh() {
         return finishedRoundsSinceRefresh;
+    }
+
+    public synchronized int getNextRefreshAfterRounds(int roomIntervalRounds) {
+        if (pendingPoolId != null && pendingMode == SwitchMode.NEXT_ROUND) {
+            return 1;
+        }
+        return Math.max(0, resolveRoundsPerStay(roomIntervalRounds) - finishedRoundsSinceRefresh);
+    }
+
+    public synchronized boolean isRotationEnabled() {
+        return pools.size() > 1;
     }
 
     /**
      * Set the pending pool, taking effect on the next refresh. The target must belong to the frozen list.
      */
     public synchronized void switchPool(int poolId) {
-        if (poolById(poolId) == null) {
+        switchPool(poolId, SwitchMode.NEXT_REFRESH);
+    }
+
+    public synchronized void switchPool(int poolId, SwitchMode mode) {
+        ChartPool.PoolSnapshot target = poolById(poolId);
+        if (target == null) {
             throw new IllegalArgumentException("Pool not in room chart pool list: " + poolId);
         }
+        if (mode == null) {
+            throw new IllegalArgumentException("Pool switch mode is required");
+        }
+        if (mode == SwitchMode.IMMEDIATE) {
+            currentPool = target;
+            pendingPoolId = null;
+            pendingMode = SwitchMode.NEXT_REFRESH;
+            finishedRoundsSinceRefresh = 0;
+            return;
+        }
         pendingPoolId = poolId;
+        pendingMode = mode;
+    }
+
+    /** Applies a next-round switch before the next selection snapshot is built. */
+    public synchronized void beginRound() {
+        if (pendingPoolId != null && pendingMode == SwitchMode.NEXT_ROUND) {
+            applyPendingPool();
+        }
     }
 
     /**
@@ -91,14 +136,27 @@ public final class RoomChartPool {
 
     private void refreshCurrentPool() {
         if (pendingPoolId != null) {
-            currentPool = poolById(pendingPoolId);
-            pendingPoolId = null;
+            applyPendingPool();
         } else {
             int index = poolIndex(currentPool.id());
             currentPool = pools.get((index + 1) % pools.size());
+            finishedRoundsSinceRefresh = 0;
+            Server.getLogger().info("Room chart pool rotated to {} ({} rounds finished)", currentPool.id(), currentPool.category());
         }
+    }
+
+    private void applyPendingPool() {
+        ChartPool.PoolSnapshot target = poolById(pendingPoolId);
+        if (target == null) {
+            pendingPoolId = null;
+            pendingMode = SwitchMode.NEXT_REFRESH;
+            throw new IllegalStateException("Pending pool disappeared from room chart pool list");
+        }
+        currentPool = target;
+        pendingPoolId = null;
+        pendingMode = SwitchMode.NEXT_REFRESH;
         finishedRoundsSinceRefresh = 0;
-        Server.getLogger().info("Room chart pool rotated to {} ({} rounds finished)", currentPool.id(), currentPool.category());
+        Server.getLogger().info("Room chart pool switched to {}", currentPool.id());
     }
 
     private ChartPool.PoolSnapshot poolById(int poolId) {

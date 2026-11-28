@@ -4,7 +4,7 @@
 
 房间不再依赖房主推进流程，而是由服务端自动完成投票、倒计时、准备、开局、结算和下一轮检查。
 
-核心玩法围绕谱池投票展开：玩家在 `SelectChart` 阶段通过选谱操作为当前谱池内曲目投票，达到开局人数后进入可配置倒计时，倒计时结束后锁定票数最高的曲目。谱池、当前池快照、刷新轮次、收藏夹 id 和 ChartInfo 缓存均通过 `data` 目录下的 JSON 文件持久化。
+核心玩法围绕谱池投票展开：玩家在 `SelectChart` 阶段通过选谱操作为当前谱池内曲目投票，达到开局人数后进入可配置倒计时，倒计时结束后锁定票数最高的曲目。谱池定义、房间配置和 ChartInfo 缓存通过 `data` 目录下的 JSON 文件持久化；房间创建后会固化谱池快照，当前池、pending、轮换计数等运行时状态不跨重启保留。旧配置若只启用一个默认池，启动时会自动补入第一个非空可用池，避免新玩家房间永远单池自转。
 
 该分支还增加了活动运营相关能力，包括控制台强制结束当前局、控制台管理谱池、通过锁房按钮查看当前谱池状态、积分系统、结算排名和通过创建 `rank` 房间查看积分排行榜。
 
@@ -54,9 +54,10 @@ HTTP 端口绑定失败时服务端会直接启动失败并提示，避免出现
 | `say <text>` | 向所有在线玩家广播 |
 | `admin list` / `admin add <userId>` / `admin remove <userId>` | 管理员名单 |
 | `room list` / `room create <id> [poolId...]` / `room remove <id>` | 房间管理 |
-| `room <id> end` | 强制结束当前 Playing |
+| `room <id> end` | 强制结束当前 Playing，本轮记为 aborted 且不计积分 |
+| `room <id> close [reason...]` | 强制关闭房间并移出全部玩家和观战者 |
 | `room <id> config <key> <value>` | 房间配置，含 `interval`（池未单独设置轮次时的兜底间隔） |
-| `room <id> pool switch <poolId>` | 设置下一轮生效的池 |
+| `room <id> pool switch <poolId> [NEXT_REFRESH\|NEXT_ROUND\|IMMEDIATE]` | 切换谱池；默认下次刷新生效，NEXT_ROUND 下一轮选谱前生效，IMMEDIATE 仅选谱阶段可用 |
 | `room <id> pool favorite <favoriteId\|none>` | 覆盖当前池展示收藏夹 |
 | `pool list` | 列出全部谱池及其类别、顺序、容量与轮次配额 |
 | `pool add <id> <chartIds...>` / `pool remove <id>` | 增删谱池（允许建空池后再挑谱） |
@@ -71,6 +72,15 @@ HTTP 端口绑定失败时服务端会直接启动失败并提示，避免出现
 | `submission list <poolId>` | 查看某个池的投稿（含已审核） |
 | `submission approve <poolId> <chartId>` | 通过投稿并把谱面加入该池 |
 | `submission reject <poolId> <chartId> [reason]` | 拒绝投稿，可附理由 |
+
+## 积分与结算
+
+- 成绩必须属于提交者、当前谱面和本轮时间窗；同一 Phira 成绩只能结算一次。
+- 第 1～4 名分别获得 100 / 75 / 50 / 25 分，其余有效完赛者获得 10 分。
+- 多轮房间少于两份有效成绩时不发分；单人房允许正常结算。
+- 管理员强制结束的轮次标记为 `aborted`，不计积分。
+- 总榜同分并列，只展示有有效参赛记录或已有积分的玩家。
+- `data/player-points.json` 同时保存积分与幂等结算账本，崩溃后可从账本补档最近结算。
 
 ## 📮 谱面投稿
 

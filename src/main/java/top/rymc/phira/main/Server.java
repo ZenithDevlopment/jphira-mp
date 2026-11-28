@@ -26,10 +26,13 @@ import top.rymc.phira.main.game.i18n.I18nService;
 import top.rymc.phira.main.game.point.PlayerPointService;
 import top.rymc.phira.main.game.record.RoundRecordService;
 import top.rymc.phira.main.game.room.RoomManager;
+import top.rymc.phira.main.game.room.Room;
 import top.rymc.phira.main.game.room.RoomStore;
 import top.rymc.phira.main.game.room.chart.ChartIndex;
 import top.rymc.phira.main.game.room.chart.ChartPool;
 import top.rymc.phira.main.game.room.chart.SubmissionService;
+import top.rymc.phira.main.game.room.local.LocalRoom;
+import top.rymc.phira.main.game.room.state.RoomPlaying;
 import top.rymc.phira.main.http.ApiServer;
 import top.rymc.phira.main.network.ServerChannelInitializer;
 import top.rymc.phira.main.util.ExecutorServiceManager;
@@ -109,6 +112,10 @@ public class Server {
         SubmissionService.preload();
         RoundRecordService.preload();
         logger.info("Round records loaded: {}", RoundRecordService.size());
+        int recoveredRounds = PlayerPointService.recoverPendingRounds();
+        if (recoveredRounds > 0) {
+            logger.info("Recovered {} round settlement(s) from the points ledger", recoveredRounds);
+        }
 
         // Rooms created from the console or web manager never self destroy, so reap the idle ones.
         RoomManager.startWatchdog();
@@ -173,16 +180,23 @@ public class Server {
 
         logger.info("Shutting down...");
 
-        // Points and round records are batched, so write them before anything else stops.
-        PlayerPointService.flush();
-        RoundRecordService.flush();
-        RoomStore.save();
-        RoomStore.flush();
+        for (Room room : RoomManager.getAllRooms()) {
+            if (room instanceof LocalRoom localRoom && localRoom.getView().getState() instanceof RoomPlaying playing) {
+                playing.forceFinishByServer();
+            }
+        }
 
         if (onlineCount > 0) {
             logger.info("Kicking {} player(s)...", onlineCount);
             PlayerManager.getOnlinePlayers().forEach(Player::kick);
         }
+
+        RoomPlaying.awaitPendingSettlements(15);
+        RoomPlaying.shutdownRecoveryExecutor();
+        PlayerPointService.flush();
+        RoundRecordService.flush();
+        RoomStore.save();
+        RoomStore.flush();
 
         if (channelCount > 0) {
             logger.info("Closing {} channel(s)...", channelCount);

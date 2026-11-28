@@ -112,7 +112,7 @@ public class AuthenticateHandler extends SimpleServerBoundPacketHandler {
         connection.sendChat(MESSAGE_SEPARATOR);
         connection.sendChat("欢迎加入 Zenith 音游战队 服务器！");
         connection.sendChat("玩家：" + player.getName() + "（#" + player.getId() + "）");
-        connection.sendChat("当前积分：" + point.points() + "，积分排名：#" + point.rank());
+        connection.sendChat("当前积分：" + point.points() + (point.rank() > 0 ? "，积分排名：#" + point.rank() : "，暂未上榜"));
         connection.sendChat("输入房间名可创建或加入房间，房间名仅限字母、数字、-、_。");
         connection.sendChat(MESSAGE_SEPARATOR);
     }

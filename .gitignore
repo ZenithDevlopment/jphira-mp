@@ -43,7 +43,7 @@ bin/
 
 ### jphira-mp ###
 logs/
-data/
+/data/
 frontend/
 javalin/
 plugins/

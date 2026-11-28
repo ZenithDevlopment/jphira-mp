@@ -3,6 +3,7 @@ package top.rymc.phira.main.game.room.local;
 import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.Setter;
+import top.rymc.phira.main.Server;
 import top.rymc.phira.main.data.ChartInfo;
 import top.rymc.phira.main.game.exception.GameOperationException;
 import top.rymc.phira.main.game.player.Player;
@@ -12,7 +13,9 @@ import top.rymc.phira.main.game.room.RoomSnapshot;
 import top.rymc.phira.main.game.room.chart.RoomChartPool;
 import top.rymc.phira.main.game.room.state.RoomGameState;
 import top.rymc.phira.main.game.room.state.RoomGameStateReference;
+import top.rymc.phira.main.game.room.state.RoomPlaying;
 import top.rymc.phira.main.game.room.state.RoomSelectChart;
+import top.rymc.phira.main.game.session.LocalSessionManager;
 import top.rymc.phira.protocol.data.monitor.judge.JudgeEvent;
 import top.rymc.phira.protocol.data.monitor.touch.TouchFrame;
 
@@ -22,10 +25,12 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 public class LocalRoom implements Room {
 
     private final Object lifecycleLock = new Object();
+    private final Object stateLock = new Object();
 
     @Getter
     private final String roomId;
@@ -129,8 +134,27 @@ public class LocalRoom implements Room {
         return playerManager.containsMonitor(player);
     }
 
+    public void runStateTask(Runnable task) {
+        synchronized (stateLock) {
+            task.run();
+        }
+    }
+
+    public <T> T callStateTask(Supplier<T> task) {
+        synchronized (stateLock) {
+            return task.get();
+        }
+    }
+
+    public RoomGameState getCurrentState() {
+        return stateRef.get();
+    }
+
     public void join(Player player, boolean isMonitor, boolean shouldBroadcastJoin) {
         synchronized (lifecycleLock) {
+            if (closing.get() || destroyed.get()) {
+                throw GameOperationException.roomClosed();
+            }
             if (!isMonitor && playerManager.players.size() >= setting.maxPlayer) {
                 throw GameOperationException.roomFull();
             }
@@ -159,7 +183,7 @@ public class LocalRoom implements Room {
                     isMonitor ? who + " 进入房间观战" : "欢迎 " + who + " 加入房间"));
         }
 
-        stateRef.get().handleJoin(player);
+        runStateTask(() -> stateRef.get().handleJoin(player));
     }
 
     public void leave(Player player) {
@@ -187,7 +211,14 @@ public class LocalRoom implements Room {
         }
 
         playerManager.broadcast(op -> op.memberLeft(player.getId(), player.getName()));
-        stateRef.get().handleLeave(player);
+        runStateTask(() -> stateRef.get().handleLeave(player));
+        if (closing.get()) {
+            try {
+                LocalSessionManager.clearRoom(this);
+            } catch (Exception e) {
+                Server.getLogger().warn("Failed to clear suspended session while leaving closing room {}: {}", roomId, e.getMessage());
+            }
+        }
 
         if (shouldDestroy) {
             destroyRoom();
@@ -222,12 +253,13 @@ public class LocalRoom implements Room {
         }
 
         public void selectChart(Player player, int id) {
-            if (stateRef.get() instanceof RoomSelectChart state) {
-                state.vote(player, id);
-                return;
-            }
-
-            throw GameOperationException.invalidState();
+            callStateTask(() -> {
+                if (stateRef.get() instanceof RoomSelectChart state) {
+                    state.vote(player, id);
+                    return null;
+                }
+                throw GameOperationException.invalidState();
+            });
         }
 
         public void chat(Player player, String message) {
@@ -239,30 +271,42 @@ public class LocalRoom implements Room {
         }
 
         public void touchSend(Player player, List<TouchFrame> touchFrames) {
-            stateRef.get().touchSend(player, touchFrames);
+            runStateTask(() -> stateRef.get().touchSend(player, touchFrames));
             playerManager.broadcastToMonitors(operations -> operations.receiveTouchStream(player.getId(), touchFrames));
         }
 
         public void judgeSend(Player player, List<JudgeEvent> judgeEvents) {
-            stateRef.get().judgeSend(player, judgeEvents);
+            runStateTask(() -> stateRef.get().judgeSend(player, judgeEvents));
             playerManager.broadcastToMonitors(operations -> operations.receiveJudgeStream(player.getId(), judgeEvents));
         }
 
         public void requireStart(Player player) {
             validateHost(player);
-            stateRef.get().requireStart(player);
+            callStateTask(() -> {
+                stateRef.get().requireStart(player);
+                return null;
+            });
         }
 
         public void ready(Player player) {
-            stateRef.get().ready(player);
+            callStateTask(() -> {
+                stateRef.get().ready(player);
+                return null;
+            });
         }
 
         public void cancelReady(Player player) {
-            stateRef.get().cancelReady(player);
+            callStateTask(() -> {
+                stateRef.get().cancelReady(player);
+                return null;
+            });
         }
 
         public void abort(Player player) {
-            stateRef.get().abort(player);
+            callStateTask(() -> {
+                stateRef.get().abort(player);
+                return null;
+            });
         }
 
         public void played(Player player, int recordId) {
@@ -319,10 +363,87 @@ public class LocalRoom implements Room {
     private static final int SYSTEM_PLAYER_ID = -1;
 
     private final AtomicBoolean destroyed = new AtomicBoolean(false);
+    private final AtomicBoolean closing = new AtomicBoolean(false);
+
+    public boolean isClosing() {
+        return closing.get();
+    }
+
+    public boolean isDestroyed() {
+        return destroyed.get();
+    }
 
     @Override
     public boolean isEmpty() {
         return playerManager.players.isEmpty() && playerManager.monitors.isEmpty();
+    }
+
+    public record CloseResult(int players, int monitors, boolean alreadyClosed) {
+    }
+
+    public synchronized CloseResult forceClose(String reason) {
+        if (destroyed.get()) {
+            return new CloseResult(0, 0, true);
+        }
+        if (!closing.compareAndSet(false, true)) {
+            return new CloseResult(0, 0, true);
+        }
+
+        List<Player> players = new java.util.ArrayList<>(playerManager.getPlayersCopy());
+        List<Player> monitors = new java.util.ArrayList<>(playerManager.getMonitorsCopy());
+        try {
+            if (stateRef.get() instanceof RoomPlaying playing) {
+                try {
+                    playing.forceFinishByServer();
+                } catch (Exception e) {
+                    Server.getLogger().warn("Failed to finish round while closing room {}: {}", roomId, e.getMessage());
+                }
+            }
+
+            String message = reason == null || reason.isBlank() ? "房间已被管理员关闭" : "房间已被管理员关闭：" + reason;
+            try {
+                playerManager.broadcast(op -> op.receiveChat(SYSTEM_PLAYER_ID, message));
+            } catch (Exception e) {
+                Server.getLogger().warn("Failed to notify players while closing room {}: {}", roomId, e.getMessage());
+            }
+        } finally {
+            try {
+                LocalSessionManager.clearRoom(this);
+            } catch (Exception e) {
+                Server.getLogger().warn("Failed to clear suspended sessions while closing room {}: {}", roomId, e.getMessage());
+            }
+            try {
+                for (Player player : players) {
+                    try {
+                        player.kick();
+                    } catch (Exception e) {
+                        try {
+                            leave(player);
+                        } catch (Exception leaveError) {
+                            e.addSuppressed(leaveError);
+                        }
+                        Server.getLogger().warn("Failed to kick player {} from closing room {}: {}",
+                                player.getId(), roomId, e.getMessage());
+                    }
+                }
+                for (Player player : monitors) {
+                    try {
+                        player.kick();
+                    } catch (Exception e) {
+                        try {
+                            leave(player);
+                        } catch (Exception leaveError) {
+                            e.addSuppressed(leaveError);
+                        }
+                        Server.getLogger().warn("Failed to kick monitor {} from closing room {}: {}",
+                                player.getId(), roomId, e.getMessage());
+                    }
+                }
+            } finally {
+                destroy();
+            }
+        }
+        return new CloseResult(players.size(), monitors.size(), false);
     }
 
     @Override
